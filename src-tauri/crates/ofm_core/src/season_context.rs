@@ -7,6 +7,13 @@ use domain::season::{SeasonContext, SeasonPhase, TransferWindowContext, Transfer
 const TRANSFER_WINDOW_PRESEASON_DAYS: i64 = 30;
 const TRANSFER_WINDOW_POST_START_DAYS: i64 = 30;
 
+/// One open period: both ends are inclusive, so `closes_on` is deadline day.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+struct TransferWindow {
+    opens_on: NaiveDate,
+    closes_on: NaiveDate,
+}
+
 pub fn refresh_game_context(game: &mut Game) {
     game.season_context = derive_season_context(game);
 }
@@ -75,29 +82,26 @@ fn derive_transfer_window_context(
     current_date: NaiveDate,
     season_start: Option<NaiveDate>,
 ) -> TransferWindowContext {
-    let Some(mut window_season_start) = season_start else {
+    let Some(mut cycle_start) = season_start else {
         return TransferWindowContext::default();
     };
 
-    let mut opens_on = transfer_window_opens_on(window_season_start);
-    let mut closes_on = transfer_window_closes_on(window_season_start);
+    let next_window = loop {
+        let windows = transfer_windows_for_cycle(cycle_start);
+        if let Some(window) = windows.into_iter().find(|w| current_date <= w.closes_on) {
+            break window;
+        }
+        cycle_start = add_year_clamped(cycle_start);
+    };
 
-    while current_date > closes_on {
-        window_season_start = add_year_clamped(window_season_start);
-        opens_on = transfer_window_opens_on(window_season_start);
-        closes_on = transfer_window_closes_on(window_season_start);
-    }
-
-    let (status, days_until_opens, days_remaining) = if current_date < opens_on {
+    let (status, days_until_opens, days_remaining) = if current_date < next_window.opens_on {
         (
             TransferWindowStatus::Closed,
-            Some((opens_on - current_date).num_days()),
+            Some((next_window.opens_on - current_date).num_days()),
             None,
         )
-    } else if current_date > closes_on {
-        (TransferWindowStatus::Closed, None, None)
     } else {
-        let remaining = (closes_on - current_date).num_days();
+        let remaining = (next_window.closes_on - current_date).num_days();
         let status = if remaining == 0 {
             TransferWindowStatus::DeadlineDay
         } else {
@@ -108,23 +112,48 @@ fn derive_transfer_window_context(
 
     TransferWindowContext {
         status,
-        opens_on: Some(format_date(opens_on)),
-        closes_on: Some(format_date(closes_on)),
+        opens_on: Some(format_date(next_window.opens_on)),
+        closes_on: Some(format_date(next_window.closes_on)),
         days_until_opens,
         days_remaining,
     }
 }
 
+/// The windows of the season cycle beginning at `season_start`, in date order: the opening
+/// window around the first fixture, then the mid-season January window when one fits between
+/// this cycle's opening window and the next cycle's.
+///
+/// A calendar whose season starts in or just before January already has that January inside its
+/// opening window, so it gets no separate mid-season window.
+fn transfer_windows_for_cycle(season_start: NaiveDate) -> Vec<TransferWindow> {
+    let opening = TransferWindow {
+        opens_on: season_start - Duration::days(TRANSFER_WINDOW_PRESEASON_DAYS),
+        closes_on: season_start + Duration::days(TRANSFER_WINDOW_POST_START_DAYS),
+    };
+    let next_cycle_start = add_year_clamped(season_start);
+    let next_opening = TransferWindow {
+        opens_on: next_cycle_start - Duration::days(TRANSFER_WINDOW_PRESEASON_DAYS),
+        closes_on: next_cycle_start + Duration::days(TRANSFER_WINDOW_POST_START_DAYS),
+    };
+    let mut windows = vec![opening];
+    let january_year = season_start.year() + 1;
+    if let (Some(january_opens), Some(january_closes)) = (
+        NaiveDate::from_ymd_opt(january_year, 1, 1),
+        NaiveDate::from_ymd_opt(january_year, 1, 31),
+    ) {
+        let january = TransferWindow {
+            opens_on: january_opens,
+            closes_on: january_closes,
+        };
+        if january.opens_on > opening.closes_on && january.closes_on < next_opening.opens_on {
+            windows.push(january);
+        }
+    }
+    windows
+}
+
 fn format_date(date: NaiveDate) -> String {
     date.format("%Y-%m-%d").to_string()
-}
-
-fn transfer_window_opens_on(season_start: NaiveDate) -> NaiveDate {
-    season_start - Duration::days(TRANSFER_WINDOW_PRESEASON_DAYS)
-}
-
-fn transfer_window_closes_on(season_start: NaiveDate) -> NaiveDate {
-    season_start + Duration::days(TRANSFER_WINDOW_POST_START_DAYS)
 }
 
 fn add_year_clamped(date: NaiveDate) -> NaiveDate {
@@ -392,7 +421,7 @@ mod tests {
     }
 
     #[test]
-    fn derives_next_window_after_current_window_has_closed() {
+    fn derives_the_january_window_after_the_opening_window_has_closed() {
         let league = League {
             id: "league1".to_string(),
             name: "Premier Division".to_string(),
@@ -418,14 +447,99 @@ mod tests {
         assert_eq!(context.transfer_window.status, TransferWindowStatus::Closed);
         assert_eq!(
             context.transfer_window.opens_on.as_deref(),
-            Some("2027-07-02")
+            Some("2027-01-01")
         );
         assert_eq!(
             context.transfer_window.closes_on.as_deref(),
-            Some("2027-08-31")
+            Some("2027-01-31")
         );
-        assert_eq!(context.transfer_window.days_until_opens, Some(290));
+        assert_eq!(context.transfer_window.days_until_opens, Some(108));
         assert_eq!(context.transfer_window.days_remaining, None);
+    }
+
+    fn league_starting(season_start: &str) -> League {
+        League {
+            id: "league1".to_string(),
+            name: "Premier Division".to_string(),
+            season: 2026,
+            fixtures: vec![make_fixture(
+                "fx1",
+                season_start,
+                FixtureStatus::Completed,
+                1,
+            )],
+            standings: vec![
+                StandingEntry::new("team1".to_string()),
+                StandingEntry::new("team2".to_string()),
+            ],
+            transfer_log: vec![],
+            transfer_rumours: vec![],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn the_january_window_is_open_and_has_a_deadline_day() {
+        let league = league_starting("2026-08-01");
+
+        let mid_january = derive_season_context(&make_game((2027, 1, 10), Some(league.clone())));
+        assert_eq!(
+            mid_january.transfer_window.status,
+            TransferWindowStatus::Open
+        );
+        assert_eq!(
+            mid_january.transfer_window.opens_on.as_deref(),
+            Some("2027-01-01")
+        );
+        assert_eq!(
+            mid_january.transfer_window.closes_on.as_deref(),
+            Some("2027-01-31")
+        );
+        assert_eq!(mid_january.transfer_window.days_remaining, Some(21));
+        assert_eq!(mid_january.transfer_window.days_until_opens, None);
+
+        let deadline = derive_season_context(&make_game((2027, 1, 31), Some(league.clone())));
+        assert_eq!(
+            deadline.transfer_window.status,
+            TransferWindowStatus::DeadlineDay
+        );
+        assert_eq!(deadline.transfer_window.days_remaining, Some(0));
+
+        let after = derive_season_context(&make_game((2027, 2, 1), Some(league)));
+        assert_eq!(after.transfer_window.status, TransferWindowStatus::Closed);
+        assert_eq!(
+            after.transfer_window.opens_on.as_deref(),
+            Some("2027-07-02"),
+            "after January the next window is the 2027 opening window"
+        );
+        assert_eq!(after.transfer_window.days_until_opens, Some(151));
+        assert_eq!(after.transfer_window.days_remaining, None);
+    }
+
+    #[test]
+    fn a_january_starting_season_keeps_its_single_opening_window() {
+        let league = league_starting("2026-01-10");
+
+        let during_opening = derive_season_context(&make_game((2026, 1, 15), Some(league.clone())));
+        assert_eq!(
+            during_opening.transfer_window.status,
+            TransferWindowStatus::Open
+        );
+
+        let mid_year = derive_season_context(&make_game((2026, 6, 1), Some(league)));
+        assert_eq!(
+            mid_year.transfer_window.status,
+            TransferWindowStatus::Closed
+        );
+        assert_eq!(
+            mid_year.transfer_window.opens_on.as_deref(),
+            Some("2026-12-11"),
+            "January 2027 is inside next season's opening window, not a separate window"
+        );
+        assert_eq!(
+            mid_year.transfer_window.closes_on.as_deref(),
+            Some("2027-02-09")
+        );
     }
 
     #[test]
