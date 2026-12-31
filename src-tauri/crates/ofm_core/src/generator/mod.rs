@@ -354,6 +354,10 @@ fn restamp_opening_wage_envelopes(team: &mut Team, players: &[Player], staff: &[
     let weekly_wage_bill = player_wages + staff_wages;
     team.wage_budget = normalized_wage_budget(weekly_wage_bill, team.reputation);
     floor_opening_cash(team, weekly_wage_bill);
+    // Stamped after the runway floor: a club whose drawn cash sat below the floor used to keep a
+    // transfer budget of 15% of the pre-floor figure, opening with a near-zero budget beside a
+    // healthy opening balance. The same 15% share the end-of-season refill uses.
+    team.transfer_budget = ((team.finance as f64 * 0.15) as i64).max(0);
 }
 
 fn floor_opening_cash(team: &mut Team, weekly_wage_bill: i64) {
@@ -2732,8 +2736,36 @@ mod tests {
                     "{} opened without the minimum wage runway",
                     team.name
                 );
+                assert_eq!(
+                    team.transfer_budget,
+                    ((team.finance as f64 * 0.15) as i64).max(0),
+                    "{} opened with a transfer budget not tied to its opening cash",
+                    team.name
+                );
             }
         }
+    }
+
+    #[test]
+    fn the_opening_transfer_budget_follows_the_floored_opening_cash() {
+        let mut team = Team::new(
+            "team-1".to_string(),
+            "United".to_string(),
+            "UNI".to_string(),
+            "England".to_string(),
+            "Manchester".to_string(),
+            "Ground".to_string(),
+            50_000,
+        );
+        team.finance = 90_000;
+        team.transfer_budget = 13_500;
+        let mut member = make_import_staff("s1", Some("team-1"), StaffRole::AssistantManager);
+        member.wage = 10_000;
+
+        restamp_opening_wage_envelopes(&mut team, &[], &[member]);
+
+        assert_eq!(team.finance, 160_000);
+        assert_eq!(team.transfer_budget, 24_000);
     }
 
     #[test]
